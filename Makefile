@@ -81,6 +81,8 @@ check: ci ## Alias for ci
 # pattern below, never a bare `&&` chain that would skip teardown on
 # failure.
 test-integration: ## Run live cross-language round-trip (needs Docker + Python 3.12 venv)
+	@python3 -c "from messagebus.envelope.v1 import envelope_pb2" 2>/dev/null || \
+		{ echo "test-integration: bare 'python3' ($$(command -v python3)) cannot import messagebus.envelope -- activate the message-bus-python .venv (message-bus-python/.venv/bin/activate) so its bin/ is ahead of the system python3 on PATH, then retry." >&2; exit 1; }
 	docker compose -f test-harness/docker-compose.yml up -d
 	( cd test-harness && MSGBUS_X_RT=1 go test ./... -race -run TestCrossLanguageRoundTrip -v ) ; status=$$? ; \
 	docker compose -f test-harness/docker-compose.yml down -v ; \
