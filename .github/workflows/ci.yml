@@ -1,0 +1,154 @@
+# CI for message-bus-golang.
+#
+# Cross-repo dependency decision (locked, see this task's brief -- do not
+# change): this module resolves the envelope contract via a local `replace`
+# in go.mod pointing at ../message-bus-contracts/envelope (a DEV-only
+# sibling-checkout wiring, never touched by this workflow). CI reproduces
+# that sibling checkout with an explicit `path:` on a second actions/checkout
+# step, rather than switching to a versioned/tagged require -- both jobs
+# below check out JinishBhardwaj/message-bus-contracts@develop next to this
+# repo's own checkout so `../message-bus-contracts/envelope` resolves
+# exactly as it does locally.
+name: CI
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+  workflow_dispatch:
+
+env:
+  GO_VERSION: '1.23'
+
+jobs:
+  # Required job: build/vet/fmt/unit-test only. Never touches Docker, a
+  # broker, or Python -- this is the check every push/PR to develop must
+  # pass.
+  unit:
+    name: unit (build, vet, fmt-check, go test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout message-bus-golang (this repo)
+        uses: actions/checkout@v4
+        with:
+          path: message-bus-golang
+
+      # Sibling checkout so go.mod's `replace .../envelope => ../message-bus-contracts/envelope`
+      # resolves -- see the header comment above.
+      - name: Checkout message-bus-contracts (sibling, for the envelope replace directive)
+        uses: actions/checkout@v4
+        with:
+          repository: JinishBhardwaj/message-bus-contracts
+          ref: develop
+          path: message-bus-contracts
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: make build
+        working-directory: message-bus-golang
+        run: make build
+
+      - name: make vet
+        working-directory: message-bus-golang
+        run: make vet
+
+      - name: make fmt-check
+        working-directory: message-bus-golang
+        run: make fmt-check
+
+      - name: go test ./bus/... -race
+        working-directory: message-bus-golang
+        run: go test ./bus/... -race
+
+  # Optional / best-effort job: the LIVE cross-language round-trip suite
+  # (test-harness module). Manual-only (workflow_dispatch), NOT part of the
+  # required check set, because it needs:
+  #   * both language toolchains (Go + Python 3.12),
+  #   * a live RabbitMQ broker,
+  #   * BOTH sibling repos checked out (message-bus-contracts AND
+  #     message-bus-python, the latter only needed here, never by `unit`).
+  # That is too heavy/fragile to gate every push/PR on, so a maintainer runs
+  # it by hand via "Run workflow" when they specifically want the live
+  # round-trip re-verified (e.g. after a wire-contract or retry/RPC change).
+  #
+  # Broker note: this job deliberately does NOT declare a `services:`
+  # RabbitMQ container. test-harness's own Go test code
+  # (test-harness/harness_docker.go's startRabbitMQ/stopRabbitMQ -- out of
+  # scope for this tooling task to modify) already starts/stops a broker
+  # itself via `docker compose -f test-harness/docker-compose.yml`, bound to
+  # the SAME fixed host ports (5672/15672) a `services:` container would
+  # also try to claim on this runner -- the two would collide ("port is
+  # already allocated"). test-harness's own docker-compose-managed broker is
+  # therefore this job's single source of truth for the broker, exactly
+  # mirroring `make test-integration` locally; see this repo's root
+  # Makefile for the same rationale.
+  integration:
+    name: integration (live cross-language round-trip, manual, best-effort)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout message-bus-golang (this repo)
+        uses: actions/checkout@v4
+        with:
+          path: message-bus-golang
+
+      - name: Checkout message-bus-contracts (sibling)
+        uses: actions/checkout@v4
+        with:
+          repository: JinishBhardwaj/message-bus-contracts
+          ref: develop
+          path: message-bus-contracts
+
+      # test-harness/python_helper.py hardcodes
+      # ../../message-bus-python relative to itself (i.e. a sibling of this
+      # repo's own checkout) -- see that script's own module doc comment.
+      - name: Checkout message-bus-python (sibling, python side of the round-trip)
+        uses: actions/checkout@v4
+        with:
+          repository: JinishBhardwaj/message-bus-python
+          ref: develop
+          path: message-bus-python
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # python_helper.py imports messagebus.rabbitmq/.registry/.rpc/.typed
+      # (message-bus-python/src, added to sys.path by the script itself) and
+      # messagebus.messages.v1 (message-bus-contracts/messages/gen/python,
+      # also added to sys.path by the script itself -- neither needs a pip
+      # install). What DOES need installing is messagebus.envelope.v1 (the
+      # one third-party runtime dependency message-bus-python's own
+      # pyproject.toml declares, `messagebus-contracts-envelope`) plus the
+      # rabbitmq extra's aio-pika -- neither of which is resolvable from
+      # PyPI, so: editable-install the envelope contract first, then
+      # editable-install message-bus-python itself with --no-deps (its
+      # pyproject only knows the PyPI name `messagebus-contracts-envelope`,
+      # not this sibling path -- `tool.uv.sources` is a uv-only override,
+      # not honored by plain pip), then install aio-pika directly per its
+      # own [rabbitmq] extra's version constraint.
+      - name: Create a 3.12 venv and install the python sibling's deps
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          pip install -e message-bus-contracts/envelope
+          pip install -e message-bus-python --no-deps
+          pip install "aio-pika>=9.4,<11"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Live cross-language round-trip (MSGBUS_X_RT=1, -race)
+        working-directory: message-bus-golang/test-harness
+        env:
+          MSGBUS_X_RT: '1'
+        run: go test ./... -race -run TestCrossLanguageRoundTrip -v

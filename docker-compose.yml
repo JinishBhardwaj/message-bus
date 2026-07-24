@@ -1,0 +1,36 @@
+# docker-compose.yml -- plain local-dev RabbitMQ broker for this library.
+#
+# Independent of test-harness/docker-compose.yml (that one belongs to, and
+# is managed exclusively by, the test-harness module's own Go test code --
+# see this repo's root Makefile for the full rationale). This file is for
+# manually running/exercising bus/rabbitmq against a real broker during
+# development (`make broker-up` / `make broker-down`).
+#
+# Mirrors test-harness/docker-compose.yml's broker definition (same image,
+# credentials, ports, healthcheck) so behavior observed against one matches
+# the other.
+
+version: '3.9'
+
+services:
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    ports:
+      - "5672:5672"      # AMQP
+      - "15672:15672"    # Management HTTP
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: rabbitmq-diagnostics -q ping
+      interval: 5s
+      timeout: 10s
+      retries: 10
+      start_period: 5s
+    restart: on-failure
+    networks:
+      - bus-network
+
+networks:
+  bus-network:
+    driver: bridge
